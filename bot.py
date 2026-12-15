@@ -1,7 +1,7 @@
 import os
 import time
-import random
-import string
+import asyncio
+import secrets
 import requests
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -11,14 +11,16 @@ from fastapi.middleware.cors import CORSMiddleware
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8752830051"))
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9068034950:AAFzckcKze0R57NwnUTEkOEN_pM3xBTVwVo")
 VPLINK_TOKEN = os.getenv("VPLINK_TOKEN", "0bde4487a78ea474097abaf20aaf0ec176431f29")
-BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://custom-sms-210u.onrender.com").rstrip("/")
-REWARD_AMOUNT = float(os.getenv("REWARD_AMOUNT", "5.0"))  # প্রতি এডে কত টাকা
-AD_COOLDOWN = 15  # সেকেন্ড (একই ইউজার বারবার যেন টাকা না নিতে পারে)
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://sabbir-xyz-watch-add-and-earn-muny.onrender.com").rstrip("/")
+REWARD_AMOUNT = float(os.getenv("REWARD_AMOUNT", "5.0"))
+AD_COOLDOWN = int(os.getenv("AD_COOLDOWN", "15"))       # সেকেন্ড
+TOKEN_TTL = int(os.getenv("TOKEN_TTL", "300"))          # টোকেনের মেয়াদ (৫ মিনিট)
 
 # ================= STORAGE =================
-# মেমোরি স্টোরেজ (Render রিস্টার্ট হলে রিসেট হবে, প্রয়োজনে DB ব্যবহার করা যাবে)
-users = {}         # { user_id: {"balance": 0.0, "ads": 0, "last_ad": 0, "pending": 0} }
-admin_state = {}   # { admin_id: {"step": "url"|"token", "url": "..."} }
+users = {}          # { user_id: {"balance": 0.0, "ads": 0, "last_ad": 0, "pending": 0} }
+admin_state = {}    # { admin_id: {"step": ..., "url": ...} }
+verify_tokens = {}  # { token: {"user_id": int, "expires_at": float, "used": bool} }
+bot_username = os.getenv("BOT_USERNAME", "")  # অপশনাল, অটো ডিটেক্ট হবে
 
 app = FastAPI()
 app.add_middleware(
@@ -64,9 +66,17 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
 def answer_callback(callback_id, text=""):
     return tg_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
 
+def fetch_bot_username():
+    global bot_username
+    try:
+        res = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe", timeout=10).json()
+        if res.get("ok"):
+            bot_username = res["result"].get("username", "")
+    except Exception as e:
+        print("getMe error:", e)
+
 # ================= VPLINK SHORTENER =================
-def shorten_url(long_url: str) -> str | None:
-    """VPLINK API দিয়ে শর্টলিংক তৈরি করে"""
+def shorten_url(long_url: str):
     api_url = f"https://vplink.in/api?api={VPLINK_TOKEN}&url={requests.utils.quote(long_url, safe='')}&format=text"
     try:
         res = requests.get(api_url, timeout=15)
@@ -79,16 +89,34 @@ def shorten_url(long_url: str) -> str | None:
         print("VPLINK Error:", e)
         return None
 
-# ================= USER DATA HELPERS =================
+# ================= USER & TOKEN HELPERS =================
 def get_user(user_id: int):
     if user_id not in users:
-        users[user_id] = {
-            "balance": 0.0,
-            "ads": 0,
-            "last_ad": 0,
-            "pending": 0
-        }
+        users[user_id] = {"balance": 0.0, "ads": 0, "last_ad": 0, "pending": 0}
     return users[user_id]
+
+def cleanup_tokens():
+    now = time.time()
+    for t in list(verify_tokens.keys()):
+        info = verify_tokens[t]
+        # মেয়াদোত্তীর্ণ টোকেন মুছে ফেলা
+        if now > info["expires_at"] + 600:
+            verify_tokens.pop(t, None)
+
+def create_verify_token(user_id: int) -> str:
+    cleanup_tokens()
+    # এই ইউজারের আগের অব্যবহৃত টোকেন বাতিল করা
+    for t, info in list(verify_tokens.items()):
+        if info["user_id"] == user_id and not info["used"]:
+            verify_tokens.pop(t, None)
+
+    token = secrets.token_urlsafe(24)
+    verify_tokens[token] = {
+        "user_id": user_id,
+        "expires_at": time.time() + TOKEN_TTL,
+        "used": False,
+    }
+    return token
 
 # ================= KEYBOARDS =================
 def main_menu_keyboard(user_id: int):
@@ -137,21 +165,23 @@ async def telegram_webhook(request: Request):
                 new_base = state["url"]
                 admin_state.pop(user_id, None)
 
-                # টেস্ট ওয়েবহুক সেটআপ
                 webhook_url = f"{new_base}/webhook"
-                test_resp = requests.get(
-                    f"https://api.telegram.org/bot{new_token}/setWebhook",
-                    params={"url": webhook_url},
-                    timeout=15
-                ).json()
+                try:
+                    test_resp = requests.get(
+                        f"https://api.telegram.org/bot{new_token}/setWebhook",
+                        params={"url": webhook_url},
+                        timeout=15
+                    ).json()
+                except Exception as e:
+                    test_resp = {"ok": False, "description": str(e)}
 
                 if test_resp.get("ok"):
-                    # সফল হলে বটের গ্লোবাল কনফিগ আপডেট
                     BOT_TOKEN = new_token
                     BASE_URL = new_base
+                    fetch_bot_username()
                     send_message(
                         chat_id,
-                        f"✅ <b>ওয়েবহুক সফলভাবে সেটআপ হয়েছে!</b>\n\n"
+                        f"✅ <b>ওয়েবহুক সফলভাবে সেটআপ হয়েছে!</b>\n\n"
                         f"🔗 URL: <code>{webhook_url}</code>\n"
                         f"🤖 নতুন টোকেন অ্যাক্টিভ হয়েছে।\n\nএখন বটে /start দিয়ে টেস্ট করুন।"
                     )
@@ -159,7 +189,7 @@ async def telegram_webhook(request: Request):
                     err = test_resp.get("description", "Unknown error")
                     send_message(
                         chat_id,
-                        f"❌ <b>ওয়েবহুক সেটআপ ব্যর্থ!</b>\nকারণ: <code>{err}</code>\n\nআবার /admin দিয়ে চেষ্টা করুন।"
+                        f"❌ <b>ওয়েবহুক সেটআপ ব্যর্থ!</b>\nকারণ: <code>{err}</code>\n\nআবার /admin দিয়ে চেষ্টা করুন।"
                     )
                 return JSONResponse({"ok": True})
 
@@ -212,11 +242,12 @@ async def telegram_webhook(request: Request):
 
             answer_callback(cb_id, "এড লোড হচ্ছে...")
             edit_message(chat_id, msg_id, "⏳ <b>এড লোড হচ্ছে... অনুগ্রহ করে অপেক্ষা করুন...</b>")
+            await asyncio.sleep(1)
 
-            # ১ সেকেন্ড পর শর্টলিংক তৈরি করে বাটন পাঠাবে
-            u["pending"] = now
-            verify_url = f"{BASE_URL}/verify/{user_id}"
-            short_link = shorten_url(verify_url)
+            # ইউনিক one-time টোকেন তৈরি
+            token = create_verify_token(user_id)
+            verify_url = f"{BASE_URL}/verify/{token}"
+            short_link = await asyncio.to_thread(shorten_url, verify_url)
 
             if not short_link:
                 edit_message(
@@ -225,6 +256,7 @@ async def telegram_webhook(request: Request):
                     main_menu_keyboard(user_id)
                 )
             else:
+                u["pending"] = now
                 kb = {
                     "inline_keyboard": [
                         [{"text": "🚀 এড কমপ্লিট করতে ক্লিক করুন", "url": short_link}],
@@ -235,7 +267,8 @@ async def telegram_webhook(request: Request):
                     chat_id, msg_id,
                     f"✅ <b>এড লোড সম্পন্ন!</b>\n\n"
                     f"নিচের বাটনে ক্লিক করে এড সম্পন্ন করুন।\n"
-                    f"এড শেষ হলে আপনাকে অটোমেটিক <b>৳{REWARD_AMOUNT:.2f}</b> যোগ করা হবে।",
+                    f"লিংকটি <b>{TOKEN_TTL // 60} মিনিট</b> পর্যন্ত বৈধ এবং <b>একবারই</b> ব্যবহার করা যাবে।\n"
+                    f"এড শেষ হলে অটোমেটিক <b>৳{REWARD_AMOUNT:.2f}</b> যোগ হবে।",
                     kb
                 )
 
@@ -288,38 +321,106 @@ async def telegram_webhook(request: Request):
     return JSONResponse({"ok": True})
 
 
+# ================= ERROR PAGE =================
+def error_page(title: str, message: str):
+    return f"""
+    <!DOCTYPE html>
+    <html lang="bn">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>{title}</title>
+        <style>
+            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }}
+            body {{
+                min-height: 100vh; display: flex; align-items: center; justify-content: center;
+                background: linear-gradient(135deg, #0f172a, #1e293b, #0f172a); color: #fff; padding: 20px;
+            }}
+            .card {{
+                background: rgba(30, 41, 59, 0.92); border: 1px solid rgba(239, 68, 68, 0.4);
+                border-radius: 24px; padding: 36px 28px; max-width: 420px; width: 100%;
+                text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+            }}
+            .icon {{
+                width: 80px; height: 80px; margin: 0 auto 20px; border-radius: 50%;
+                background: linear-gradient(135deg, #ef4444, #b91c1c);
+                display: flex; align-items: center; justify-content: center; font-size: 40px;
+            }}
+            h1 {{ font-size: 21px; margin-bottom: 12px; color: #f87171; }}
+            p {{ font-size: 15px; color: #cbd5e1; line-height: 1.6; }}
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <div class="icon">✕</div>
+            <h1>{title}</h1>
+            <p>{message}</p>
+        </div>
+    </body>
+    </html>
+    """
+
+
 # ================= VERIFICATION LANDING PAGE =================
-@app.get("/verify/{user_id}", response_class=HTMLResponse)
-async def verify_ad(user_id: int):
-    u = get_user(user_id)
-    now = time.time()
-    rewarded = False
-    new_balance = u["balance"]
+@app.get("/verify/{token}", response_class=HTMLResponse)
+async def verify_ad(token: str):
+    info = verify_tokens.get(token)
 
-    # চেক করুন ইউজার সত্যিই এড শুরু করেছিল কিনা এবং কুলডাউন পাশ করেছে কিনা
-    if u["pending"] > 0 and (now - u["last_ad"] >= AD_COOLDOWN):
-        u["balance"] += REWARD_AMOUNT
-        u["ads"] += 1
-        u["last_ad"] = now
-        u["pending"] = 0
-        rewarded = True
-        new_balance = u["balance"]
-
-        # বট নোটিফিকেশন পাঠান
-        send_message(
-            user_id,
-            f"🎉 <b>অভিনন্দন! আপনার এড কমপ্লিট হয়েছে!</b>\n\n"
-            f"💰 আপনার একাউন্টে <b>৳{REWARD_AMOUNT:.2f}</b> অ্যাড করা হয়েছে।\n"
-            f"🏦 বর্তমান ব্যালেন্স: <b>৳{new_balance:.2f}</b>\n\n"
-            f"আরও টাকা ইনকাম করতে নিচের বাটনে ক্লিক করুন 👇",
-            {"inline_keyboard": [[{"text": "📺 আবার এড দেখুন", "callback_data": "watch_ad"}]]}
+    # টোকেন না পাওয়া গেলে / পুরোনো numeric URL হলে
+    if not info:
+        return HTMLResponse(
+            error_page("লিংকটি সঠিক নয়!", "টোকেনটি পাওয়া যায়নি অথবা মেয়াদোত্তীর্ণ হয়েছে। বটে গিয়ে আবার এড লোড করুন।"),
+            status_code=400
         )
 
-    status_text = (
-        f"🎉 এড সফলভাবে সম্পন্ন হয়েছে!<br>আপনার একাউন্টে <b>৳{REWARD_AMOUNT:.2f}</b> যোগ করা হয়েছে।"
-        if rewarded else
-        "✅ এড ভেরিফিকেশন সম্পন্ন হয়েছে!<br>আপনি ইতিমধ্যে এই এডের রিওয়ার্ড পেয়েছেন অথবা এটি মেয়াদোত্তীর্ণ।"
+    # আগেই ব্যবহার شده কিনা
+    if info["used"]:
+        return HTMLResponse(
+            error_page("লিংকটি আগেই ব্যবহার করা হয়েছে!", "প্রতিটি এড লিংক একবারই ব্যবহার করা যায়। নতুন এডের জন্য বটে গিয়ে আবার ক্লিক করুন।"),
+            status_code=400
+        )
+
+    # মেয়াদ শেষ কিনা
+    now = time.time()
+    if now > info["expires_at"]:
+        verify_tokens.pop(token, None)
+        return HTMLResponse(
+            error_page("লিংকের সময় শেষ!", "এই এড লিংকটির মেয়াদ শেষ হয়ে গেছে। বটে গিয়ে আবার Watch Ad ক্লিক করুন।"),
+            status_code=400
+        )
+
+    # টোকেন একবার ব্যবহারের জন্য এখনই লক করে দেওয়া (double-click safety)
+    info["used"] = True
+    user_id = info["user_id"]
+    u = get_user(user_id)
+
+    # অতিরিক্ত কুলডাউন সেফটি
+    if now - u["last_ad"] < AD_COOLDOWN:
+        return HTMLResponse(
+            error_page("একটু অপেক্ষা করুন!", "আপনি এইমাত্র রিওয়ার্ড পেয়েছেন। কিছুক্ষণ পর আবার চেষ্টা করুন।"),
+            status_code=429
+        )
+
+    # রিওয়ার্ড যোগ
+    u["balance"] += REWARD_AMOUNT
+    u["ads"] += 1
+    u["last_ad"] = now
+    u["pending"] = 0
+    new_balance = u["balance"]
+
+    # টেলিগ্রাম নোটিফিকেশন
+    send_message(
+        user_id,
+        f"🎉 <b>অভিনন্দন! আপনার এড কমপ্লিট হয়েছে!</b>\n\n"
+        f"💰 আপনার একাউন্টে <b>৳{REWARD_AMOUNT:.2f}</b> অ্যাড করা হয়েছে।\n"
+        f"🏦 বর্তমান ব্যালেন্স: <b>৳{new_balance:.2f}</b>\n\n"
+        f"আরও টাকা ইনকাম করতে নিচের বাটনে ক্লিক করুন 👇",
+        {"inline_keyboard": [[{"text": "📺 আবার এড দেখুন", "callback_data": "watch_ad"}]]}
     )
+
+    tg_link_btn = ""
+    if bot_username:
+        tg_link_btn = f'<a class="btn" href="https://t.me/{bot_username}">🤖 বটে ফিরে যান</a>'
 
     html_content = f"""
     <!DOCTYPE html>
@@ -331,41 +432,23 @@ async def verify_ad(user_id: int):
         <style>
             * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }}
             body {{
-                min-height: 100vh;
-                display: flex;
-                align-items: center;
-                justify-content: center;
+                min-height: 100vh; display: flex; align-items: center; justify-content: center;
                 background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f172a 100%);
-                color: #fff;
-                padding: 20px;
+                color: #fff; padding: 20px;
             }}
             .card {{
-                background: rgba(30, 41, 59, 0.9);
+                background: rgba(30, 41, 59, 0.92);
                 border: 1px solid rgba(56, 189, 248, 0.35);
-                border-radius: 24px;
-                padding: 36px 28px;
-                max-width: 420px;
-                width: 100%;
-                text-align: center;
-                box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+                border-radius: 24px; padding: 36px 28px; max-width: 420px; width: 100%;
+                text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.5);
                 animation: popIn 0.5s ease-out;
             }}
-            @keyframes popIn {{
-                0% {{ transform: scale(0.85); opacity: 0; }}
-                100% {{ transform: scale(1); opacity: 1; }}
-            }}
+            @keyframes popIn {{ 0% {{ transform: scale(0.85); opacity: 0; }} 100% {{ transform: scale(1); opacity: 1; }} }}
             .check-circle {{
-                width: 84px;
-                height: 84px;
-                margin: 0 auto 20px;
-                border-radius: 50%;
+                width: 84px; height: 84px; margin: 0 auto 20px; border-radius: 50%;
                 background: linear-gradient(135deg, #10b981, #059669);
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-size: 44px;
-                box-shadow: 0 0 25px rgba(16, 185, 129, 0.6);
-                animation: pulse 1.5s infinite;
+                display: flex; align-items: center; justify-content: center; font-size: 44px;
+                box-shadow: 0 0 25px rgba(16, 185, 129, 0.6); animation: pulse 1.5s infinite;
             }}
             @keyframes pulse {{
                 0%, 100% {{ box-shadow: 0 0 20px rgba(16, 185, 129, 0.5); }}
@@ -373,38 +456,18 @@ async def verify_ad(user_id: int):
             }}
             h1 {{ font-size: 22px; margin-bottom: 10px; color: #34d399; }}
             p {{ font-size: 15px; color: #cbd5e1; line-height: 1.6; margin-bottom: 18px; }}
-            .reward {{
-                font-size: 28px;
-                font-weight: 800;
-                color: #fbbf24;
-                margin: 14px 0;
-            }}
+            .reward {{ font-size: 28px; font-weight: 800; color: #fbbf24; margin: 14px 0; }}
             .timer {{
-                margin-top: 18px;
-                font-size: 14px;
-                color: #94a3b8;
-                background: rgba(15, 23, 42, 0.7);
-                padding: 10px 16px;
-                border-radius: 12px;
-                display: inline-block;
+                margin-top: 18px; font-size: 14px; color: #94a3b8;
+                background: rgba(15, 23, 42, 0.7); padding: 10px 16px; border-radius: 12px; display: inline-block;
             }}
-            .progress {{
-                width: 100%;
-                height: 8px;
-                background: #334155;
-                border-radius: 99px;
-                overflow: hidden;
-                margin-top: 14px;
-            }}
-            .progress-bar {{
-                height: 100%;
-                width: 100%;
-                background: linear-gradient(90deg, #38bdf8, #10b981);
-                animation: shrink 3s linear forwards;
-            }}
-            @keyframes shrink {{
-                from {{ width: 100%; }}
-                to {{ width: 0%; }}
+            .progress {{ width: 100%; height: 8px; background: #334155; border-radius: 99px; overflow: hidden; margin-top: 14px; }}
+            .progress-bar {{ height: 100%; width: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); animation: shrink 3s linear forwards; }}
+            @keyframes shrink {{ from {{ width: 100%; }} to {{ width: 0%; }} }}
+            .btn {{
+                display: inline-block; margin-top: 20px; padding: 12px 22px; border-radius: 14px;
+                background: linear-gradient(135deg, #38bdf8, #0284c7); color: #fff; text-decoration: none;
+                font-weight: 700; font-size: 15px;
             }}
         </style>
     </head>
@@ -412,10 +475,11 @@ async def verify_ad(user_id: int):
         <div class="card">
             <div class="check-circle">✓</div>
             <h1>এড কমপ্লিট হয়েছে!</h1>
-            <p>{status_text}</p>
+            <p>🎉 আপনার একাউন্টে <b>৳{REWARD_AMOUNT:.2f}</b> যোগ করা হয়েছে এবং বটে নোটিফিকেশন পাঠানো হয়েছে।</p>
             <div class="reward">৳{new_balance:.2f}</div>
-            <div class="timer" id="status">বটে ফিরে যাওয়া হচ্ছে... <span id="sec">3</span> সেকেন্ড</div>
+            <div class="timer" id="status">টেলিগ্রাম বটে ফিরে যাওয়া হচ্ছে... <span id="sec">3</span> সেকেন্ড</div>
             <div class="progress"><div class="progress-bar"></div></div>
+            {tg_link_btn}
         </div>
         <script>
             let count = 3;
@@ -425,7 +489,7 @@ async def verify_ad(user_id: int):
                 if (secEl) secEl.textContent = count;
                 if (count <= 0) {{
                     clearInterval(interval);
-                    document.getElementById('status').innerHTML = "✅ টেলিগ্রাম বটে ফিরে যান এবং চেক করুন!";
+                    document.getElementById('status').innerHTML = "✅ টেলিগ্রাম বটে ফিরে গিয়ে ব্যালেন্স চেক করুন!";
                 }}
             }}, 1000);
         </script>
@@ -442,7 +506,7 @@ async def root():
 
 @app.on_event("startup")
 def startup_event():
-    # Render এ ওঠার সময় অটোমেটিক ওয়েবহুক সেট করার চেষ্টা করবে
+    fetch_bot_username()
     if BASE_URL and BOT_TOKEN:
         webhook_url = f"{BASE_URL}/webhook"
         try:
