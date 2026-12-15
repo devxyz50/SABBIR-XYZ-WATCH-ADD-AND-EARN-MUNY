@@ -14,3 +14,7 @@ services:
         value: "0bde4487a78ea474097abaf20aaf0ec176431f29"
       - key: REWARD_AMOUNT
         value: "5"
+      - key: AD_COOLDOWN
+        value: "15"
+      - key: TOKEN_TTL
+        value: "300"
