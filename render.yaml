@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: watch-ad-earn-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: ADMIN_ID
+        value: "8752830051"
+      - key: BOT_TOKEN
+        value: "9068034950:AAFzckcKze0R57NwnUTEkOEN_pM3xBTVwVo"
+      - key: VPLINK_TOKEN
+        value: "0bde4487a78ea474097abaf20aaf0ec176431f29"
+      - key: REWARD_AMOUNT
+        value: "5"
